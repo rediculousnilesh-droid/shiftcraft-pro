@@ -1,0 +1,170 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.graph_objects as go
+from datetime import datetime, timedelta
+
+st.set_page_config(layout="wide")
+
+st.title("ShiftCraft – Interval to Shift HC Converter")
+
+# -----------------------------------
+# Helper Functions
+# -----------------------------------
+
+def generate_time_slots():
+    return pd.date_range("00:00", "23:30", freq="30min").strftime("%H:%M").tolist()
+
+def time_to_minutes(t):
+    h, m = map(int, t.split(":"))
+    return h * 60 + m
+
+def calculate_overlap(int_start, int_end, shift_start, shift_end):
+    if shift_end < shift_start:  # Midnight crossing
+        shift_end += 1440
+        if int_start < shift_start:
+            int_start += 1440
+            int_end += 1440
+
+    return max(0, min(int_end, shift_end) - max(int_start, shift_start))
+
+def round_value(value, mode):
+    if mode == "Round Nearest":
+        return round(value)
+    elif mode == "Round Up":
+        return np.ceil(value)
+    else:
+        return value
+
+# -----------------------------------
+# File Upload
+# -----------------------------------
+
+uploaded_file = st.sidebar.file_uploader("Upload Excel File", type=["xlsx"])
+
+if uploaded_file:
+
+    df = pd.read_excel(uploaded_file)
+
+    st.subheader("Data Preview")
+    st.dataframe(df.head())
+
+    # Assume first column contains time
+    time_col = df.columns[0]
+    day_cols = df.columns[11:18]  # L–S
+
+    df["Interval_Start"] = df[time_col].astype(str).str[:5]
+    df["Start_Min"] = df["Interval_Start"].apply(time_to_minutes)
+    df["End_Min"] = df["Start_Min"] + 30
+
+    # -----------------------------------
+    # Shift Builder
+    # -----------------------------------
+
+    st.sidebar.header("Shift Configuration")
+
+    num_shifts = st.sidebar.number_input("Number of Shifts", 1, 6, 2)
+
+    time_options = generate_time_slots()
+    shifts = []
+
+    for i in range(int(num_shifts)):
+        st.sidebar.markdown(f"### Shift {i+1}")
+        shift_name = st.sidebar.text_input(f"Shift {i+1} Name", f"Shift {i+1}")
+        start = st.sidebar.selectbox(f"Start {i+1}", time_options, key=f"s{i}")
+        end = st.sidebar.selectbox(f"End {i+1}", time_options, key=f"e{i}")
+
+        shifts.append({
+            "name": shift_name,
+            "start": time_to_minutes(start),
+            "end": time_to_minutes(end)
+        })
+
+    rounding_mode = st.sidebar.selectbox(
+        "Rounding Mode",
+        ["Keep Decimal", "Round Nearest", "Round Up"]
+    )
+
+    # -----------------------------------
+    # Assignment Engine
+    # -----------------------------------
+
+    assignment = []
+
+    for idx, row in df.iterrows():
+        overlaps = []
+        for shift in shifts:
+            overlap = calculate_overlap(
+                row["Start_Min"],
+                row["End_Min"],
+                shift["start"],
+                shift["end"]
+            )
+            overlaps.append(overlap)
+
+        if max(overlaps) > 0:
+            assigned_shift = shifts[np.argmax(overlaps)]["name"]
+        else:
+            assigned_shift = "Unassigned"
+
+        assignment.append(assigned_shift)
+
+    df["Assigned_Shift"] = assignment
+
+    # -----------------------------------
+    # Shift Level Calculation
+    # -----------------------------------
+
+    shift_summary = {}
+
+    for shift in shifts:
+        shift_name = shift["name"]
+        shift_data = df[df["Assigned_Shift"] == shift_name]
+
+        if not shift_data.empty:
+            shift_avg = shift_data[day_cols].mean()
+            shift_avg = shift_avg.apply(lambda x: round_value(x, rounding_mode))
+            shift_summary[shift_name] = shift_avg
+
+    shift_summary_df = pd.DataFrame(shift_summary).T
+
+    # -----------------------------------
+    # Tabs
+    # -----------------------------------
+
+    tab1, tab2 = st.tabs(["Interval View", "Shift Summary"])
+
+    # -----------------------------------
+    # Interval Graph
+    # -----------------------------------
+
+    with tab1:
+
+        selected_day = st.selectbox("Select Day", day_cols)
+
+        fig = go.Figure()
+
+        fig.add_trace(go.Scatter(
+            x=df["Interval_Start"],
+            y=df[selected_day],
+            mode='lines',
+            name='Interval HC'
+        ))
+
+        st.plotly_chart(fig, use_container_width=True)
+
+    # -----------------------------------
+    # Shift Summary
+    # -----------------------------------
+
+    with tab2:
+
+        st.subheader("Shift Level Average HC (Sun–Sat)")
+        st.dataframe(shift_summary_df)
+
+        st.download_button(
+            label="Download Shift Summary",
+            data=shift_summary_df.to_csv().encode("utf-8"),
+            file_name="Shift_Summary.csv",
+            mime="text/csv"
+        )
